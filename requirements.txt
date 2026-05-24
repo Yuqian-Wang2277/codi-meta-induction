@@ -1,0 +1,16 @@
+# Core training dependencies
+agentlightning>=0.1.0
+torch>=2.0.0
+transformers>=4.40.0
+
+# Inference
+vllm>=0.4.0
+openai>=1.0.0
+httpx>=0.25.0
+
+# Data
+tomllib  # stdlib in Python 3.11+; install tomli for older versions
+
+# Dev tools (optional but recommended)
+black>=24.0.0
+flake8>=7.0.0

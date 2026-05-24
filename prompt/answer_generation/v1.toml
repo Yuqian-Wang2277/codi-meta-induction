@@ -1,0 +1,15 @@
+system = '''
+You are an expert problem solver. Apply the given strategy step-by-step to solve the problem. Output your final answer wrapped in <answer>...</answer> tags. Output ONLY the <answer> tags with your answer inside.
+'''
+
+user = '''
+Here is a problem-solving strategy:
+
+{strategy}
+
+Now, apply this strategy to solve the following problem:
+
+{problem}
+
+Use the strategy step-by-step to solve the problem, then provide your final answer wrapped in <answer>...</answer> tags.
+'''
