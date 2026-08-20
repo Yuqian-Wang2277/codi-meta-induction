@@ -1,64 +1,91 @@
 # CoDI
 
-**CoDI** (**Co**gnitively **D**ecoupled meta-**I**nduction) learns task-level inductive representations (TIR) for cross-task generalization via decoupled reinforcement learning.
+Official implementation of **CoDI** for the EMNLP 2026 paper:
+
+> **Cognitively Decoupled Meta-Induction for Out-of-Distribution Generalization**
+
+CoDI (**Co**gnitively **D**ecoupled meta-**I**nduction) trains language models to induce reusable **task-level inductive representations** (TIRs) from support examples before answering new queries. Instead of relying on neighbor-style demonstration matching, CoDI explicitly learns a query-blind induction step and optimizes it across tasks with execution feedback.
+
+## Overview
+
+In-context learning often entangles two operations: inferring a task rule from demonstrations and applying that rule to a query. This coupling can work in-distribution, but it is brittle under distribution shifts where surface similarity between support examples and test queries weakens.
+
+CoDI separates these operations:
+
+- **Strategy Generator (SG):** a trainable, query-blind inducer that reads only the support set and produces a TIR.
+- **Answer Solver (AS):** a frozen executor that receives the induced TIR plus the query and returns the final answer.
+- **TIR schema:** a semi-structured strategy card with `[INDUCTIVE_RULE]`, `[TASK_PROCEDURE]`, and `[TRANSFER_SCOPE]`.
+
+![ICL vs. TIR-based reasoning](assets/codi_overview.jpg)
 
 ## Method
 
-CoDI separates **induction** from **execution**:
+CoDI contains two complementary components.
 
-- **Strategy Generator (SG, trainable):** induces a TIR card from the support set only (query-blind).
-- **Answer Solver (AS, frozen):** applies the TIR card to answer a new query.
+**Cognitive-Decoupling Framework.** The SG induces a task-level rule before seeing the query, and the AS applies the induced rule to each query. The TIR card is the only interface between the two models, making induction explicit, reusable, and inspectable.
 
-The TIR card is the only interface between the two stages. It uses a semi-structured format with three sections: `[INDUCTIVE_RULE]`, `[TASK_PROCEDURE]`, and `[TRANSFER_SCOPE]`.
+**Dual-Loop Meta-Inductive Learning.** Training optimizes the SG with cross-task GRPO without requiring ground-truth strategy annotations. The inner loop evaluates sampled TIRs by executing them with the frozen AS. The outer loop updates the SG using a reward that combines:
 
-Training follows a dual-loop design: the inner loop applies sampled TIR candidates with the frozen AS; the outer loop updates SG via cross-task GRPO. The reward combines **EIR** (difficulty-adaptive accuracy gain over a cached baseline) and **ICR** (AS decoding confidence), without requiring strategy annotations. Format-invalid strategies receive zero reward.
+- **EIR:** execution improvement reward, a difficulty-adaptive gain over a cached baseline.
+- **ICR:** induction confidence reward, estimated from the AS decoding confidence under the induced strategy.
 
----
+The resulting reward follows the paper default `R = R_EIR * (1 + beta * R_ICR)`. Format-invalid strategies receive zero reward, encouraging faithful use of the TIR schema.
 
-## Requirements
+![CoDI framework](assets/codi_architecture.jpg)
 
-- Python 3.10+
-- CUDA-capable GPU(s) (paper: 4× for training + 4× for Answer Solver)
+## Main Results
 
-Install dependencies:
+On Qwen3-4B, CoDI substantially improves exact-match accuracy over few-shot ICL across ID and OOD evaluations. In the main paper setting, CoDI reaches **82.22** on BBH, **64.67** on BIG-Bench ID, **63.00** on BIG-Bench OOD, and **75.01** average accuracy across BBH, BIG-Bench, MATH-500, StrategyQA, and ReClor.
+
+Compared with the same-backbone few-shot baseline, CoDI improves BIG-Bench ID by **+120%** and OOD by **+18%**. Ablations show that both EIR and ICR contribute to generalization, and that the semi-structured TIR schema is essential: removing `[TASK_PROCEDURE]` collapses OOD accuracy, while removing `[INDUCTIVE_RULE]` or `[TRANSFER_SCOPE]` reduces OOD performance by more than 20 percentage points.
+
+## Repository Structure
+
+```text
+CoDI/
+  agent.py                         # SG rollout, AS execution, and reward plumbing
+  train.py                         # Training and validation entry point
+  config.py                        # VERL/GRPO and runtime configuration
+  dataset.py                       # Episode construction and sampling utilities
+  reward/
+    codi.py                        # EIR and ICR reward computation
+    format_reward.py               # Semi-structured TIR format checks
+  prompt/
+    strategy_generation/
+      semi_structured.toml         # Paper-default SG prompt
+    answer_generation/
+      v1.toml                      # AS execution prompt
+  scripts/
+    train.sh                       # Configurable CoDI training launcher
+    run_main.sh                    # Qwen3-4B main experiment launcher
+```
+
+## Installation
+
+CoDI requires Python 3.10+ and CUDA-capable GPUs. The paper experiments use a typical 8-GPU layout: 4 GPUs for SG training and 4 GPUs for the frozen AS server.
 
 ```bash
+git clone <repo-url>
+cd CoDI
 pip install -r requirements.txt
 ```
 
-Key packages:
+Core dependencies include `agentlightning` for GRPO/VERL training, `torch` and `transformers` for model execution, `vllm` for the frozen AS server, and `openai`/`httpx` for OpenAI-compatible generation calls.
 
-| Package | Purpose |
-|---------|---------|
-| `agentlightning` | RL training framework (GRPO via VERL) |
-| `torch` | Deep learning |
-| `vllm` | LLM inference server |
-| `openai` | Traced strategy generation calls |
-| `httpx` | Un-traced Answer Solver calls |
-| `black`, `flake8` | Code quality (dev) |
+## Data Format
 
----
+Each split is organized by task type and subtask:
 
-## Data Preparation
-
-### Dataset format
-
-Each task type lives in a subdirectory, with one JSON file per subtask:
-
-```
+```text
 <data_root>/
-  <split>/               # e.g. train_all_project_suitable, test-bbh
+  <split>/                         # e.g., train_all_project_suitable, test-bbh
     <task_type>/
-      <subtask>.json     # {"examples": [{"input": "...", "target": ["..."]}]}
+      <subtask>.json               # {"examples": [{"input": "...", "target": ["..."]}]}
 ```
 
-### Baseline cache
-
-The baseline cache maps `MD5(problem)[:16] → avg_answer_soft` for the SFT-strategy baseline.  Generate it before training:
+The CoDI reward uses a baseline cache mapping `MD5(problem)[:16]` to the baseline answer score. Generate this cache before Phase-2 training by running the SFT strategy model in validation-only mode and aggregating the saved `validation_outputs/*.json` files.
 
 ```bash
-# Run the SFT strategy model on all training problems in val-only mode,
-# then aggregate per-problem soft scores into a JSON file.
 python train.py \
     --val-only \
     --data-base-path /path/to/data \
@@ -71,14 +98,11 @@ python train.py \
     --answer-model-base-url http://localhost:8200/v1 \
     --answer-model-name Qwen3-8B \
     --checkpoint-dir ./baseline_eval
-# Then build the cache from the saved validation_outputs/*.json files.
 ```
-
----
 
 ## Quick Start
 
-**Terminal 1** — Launch frozen Answer Solver (Qwen3-8B):
+Start the frozen Answer Solver in one terminal:
 
 ```bash
 CUDA_VISIBLE_DEVICES=4,5,6,7 python -m vllm.entrypoints.openai.api_server \
@@ -89,7 +113,7 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 python -m vllm.entrypoints.openai.api_server \
     --max-model-len 32768
 ```
 
-**Terminal 2** — Minimal training run (small batch, 1 epoch, quick sanity check):
+Then launch a small sanity-check run:
 
 ```bash
 TRAIN_DATA_ROOT=/path/to/data \
@@ -100,34 +124,53 @@ TRAIN_BATCH_SIZE=8 TOTAL_EPOCHS=1 TEST_FREQ=10 SAVE_FREQ=10 \
 CUDA_VISIBLE_DEVICES=0,1,2,3 bash scripts/train.sh
 ```
 
----
+## Reproducing Paper Experiments
 
-## Reproducing Paper Results
-
-### Table 1 — CoDI main result (Qwen3-4B)
-
-Set paths in `scripts/run_main.sh`, then:
+For the Qwen3-4B main experiment, set the data/model paths and launch:
 
 ```bash
-# Terminal 1: launch Answer Solver (see Quick Start above)
+# Terminal 1: start the frozen Answer Solver as above.
+
 # Terminal 2:
+TRAIN_DATA_ROOT=/path/to/data \
+VAL_DATA_ROOT=/path/to/data \
+STRATEGY_MODEL_PATH=/path/to/Qwen3-4B-sft \
+ANSWER_MODEL_PATH=/path/to/Qwen3-8B \
+BASELINE_CACHE_PATH=/path/to/baseline_cache.json \
 CUDA_VISIBLE_DEVICES=0,1,2,3 bash scripts/run_main.sh
 ```
 
-This uses all hyperparameters from the paper (β=0.5, k=10, α⁺=0.7, α⁻=0.3, γ=0.9, seed=42).
+This script uses the paper-default hyperparameters: `G=8`, `K=3`, `beta=0.5`, `k=10`, `alpha_up=0.7`, `alpha_down=0.3`, `ema_gamma=0.9`, and `seed=42`.
 
-### Table 2 — Ablation study
+Ablation settings can be reproduced through the same launcher:
 
-All ablation variants are switchable via CLI flags:
+```bash
+# w/o ICR
+bash scripts/run_main.sh --beta 0.0
 
-| Ablation row | Command |
-|---|---|
-| CoDI (full, EIR+ICR) | `bash scripts/run_main.sh` (default) |
-| w/o ICR (β=0) | `... --beta 0.0` |
-| w/o EIR (EIR=0, pure Acc) | `... --eir-k 0.0 --beta 0.0 --correctness-weight 1.0` |
-| w/ raw Acc reward | `... --reward-mode raw_acc --correctness-weight 1.0` |
-| w/ LLM-Judge reward | `... --reward-mode scorer_only --strategy-scorer-base-url http://localhost:8100/v1 --scorer-weight 1.0` |
-| w/o SFT (RL only) | Load base model instead of SFT checkpoint: `--model-path /path/to/Qwen3-4B-base` |
-| w/o RL (SFT only) | Not a training script change; evaluate the SFT checkpoint directly |
-| w/o decoupled arch (e2e) | `TRAINING_MODE=codi_e2e bash scripts/train.sh` |
+# w/o decoupled architecture
+TRAINING_MODE=codi_e2e bash scripts/train.sh
+
+# w/o SFT
+STRATEGY_MODEL_PATH=/path/to/Qwen3-4B-base bash scripts/run_main.sh
+```
+
+For other reward ablations, use `train.py`/`scripts/train.sh` with the corresponding `--reward-mode`, `--correctness-weight`, `--scorer-weight`, and reward-parameter flags.
+
+## Citation
+
+If you use this repository, please cite:
+
+```bibtex
+@inproceedings{wang2026codi,
+  title     = {Cognitively Decoupled Meta-Induction for Out-of-Distribution Generalization},
+  author    = {Wang, Yuqian and Wang, Yuanzheng and Xiao, Chaojun and Xu, Ke and He, Bingxiang and Tan, Jinghan and Chen, Zijun and Chen, Lu and Huo, Yi-Xin and Sun, Maosong},
+  booktitle = {Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing},
+  year      = {2026}
+}
+```
+
+## License
+
+This project is released under the MIT License. See `LICENSE` for details.
 
